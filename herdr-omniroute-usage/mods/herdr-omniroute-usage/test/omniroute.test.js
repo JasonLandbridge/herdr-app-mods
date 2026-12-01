@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadUsage, redeemCredit, summarize, summarizeBalances, summarizeCodexFooter, testConnection } from "../omniroute.js";
+import { loadUsage, quotaSummaryEntries, redeemCredit, summarize, summarizeBalances, summarizeCodexFooter, testConnection } from "../omniroute.js";
+import { aggregateQuotaPace, quotaPace } from "../pace.js";
 
 const config = { url: "http://localhost:3456", token: "secret" };
 function mockFetch(handler) {
@@ -164,6 +165,49 @@ test("Codex Mixed uses counter-based quota and excludes the disabled account fro
   } finally { restore(); }
 });
 
+test("an exhausted weekly Codex allowance makes its unusable 5-hour quota zero", async () => {
+  const restore = mockFetch(url => url.includes("/api/providers")
+    ? json({ connections: [{ id: "account", provider: "codex", isActive: true, providerSpecificData: { workspacePlanType: "plus" } }] })
+    : url.includes("provider-limits")
+      ? json({ caches: { account: { quotas: {
+        session: { remainingPercentage: 75 },
+        weekly: { remainingPercentage: 0 },
+      } } } })
+      : json({ credits: [] }));
+  try {
+    const [{ accounts: [account] }] = await loadUsage(config);
+    assert.equal(account.windows.find(window => window.id === "session").remaining, 0);
+    assert.equal(account.windows.find(window => window.id === "session").reportedRemaining, 75);
+    assert.equal(account.windows.find(window => window.id === "weekly").remaining, 0);
+    assert.deepEqual(summarizeCodexFooter([account], ["session"]), { value: 0, reporting: 1, total: 1 });
+    assert.deepEqual(summarizeCodexFooter([account], ["weekly"]), { value: 0, reporting: 0, total: 1 });
+    assert.deepEqual(summarizeCodexFooter([account], ["session", "weekly"]), { value: 0, reporting: 0, total: 1 });
+  } finally { restore(); }
+});
+
+test("weekly weighted and Mixed summaries omit exhausted weekly capacity but keep session availability", () => {
+  const accounts = [
+    { id: "exhausted", provider: "codex", active: true, plan: "plus", windows: [{ id: "session", remaining: 75 }, { id: "weekly", remaining: 0 }] },
+    { id: "usable", provider: "codex", active: true, plan: "plus", windows: [{ id: "session", remaining: 40 }, { id: "weekly", remaining: 50 }] },
+    { id: "exhausted-pro", provider: "codex", active: true, plan: "prolite", windows: [{ id: "weekly", remaining: 0 }] },
+    { id: "usable-pro", provider: "codex", active: true, plan: "prolite", windows: [{ id: "weekly", remaining: 80 }] },
+  ];
+  assert.deepEqual(summarizeCodexFooter(accounts, ["session"]), { value: 20, reporting: 2, total: 4 });
+  assert.deepEqual(summarizeCodexFooter(accounts, ["weekly"]), { value: 75, reporting: 2, total: 4 });
+  assert.deepEqual(summarizeCodexFooter(accounts, ["session", "weekly"]), { value: 47.5, reporting: 2, total: 4 });
+  const unknown = { active: true, plan: "plus", windows: [] };
+  assert.deepEqual(summarizeCodexFooter([accounts[0], unknown], ["weekly"]), { value: null, reporting: 0, total: 2 });
+});
+
+test("missing, inactive, and nonzero weekly windows do not disable 5-hour quota", () => {
+  const accounts = [
+    { id: "missing", provider: "codex", active: true, plan: "plus", windows: [{ id: "session", remaining: 60 }] },
+    { id: "inactive", provider: "codex", active: false, plan: "plus", windows: [{ id: "session", remaining: 80 }, { id: "weekly", remaining: 0 }] },
+    { id: "available", provider: "codex", active: true, plan: "plus", windows: [{ id: "session", remaining: 40 }, { id: "weekly", remaining: 0.01 }] },
+  ];
+  assert.deepEqual(summarizeCodexFooter(accounts, ["session"]), { value: 50, reporting: 2, total: 2 });
+});
+
 test("Codex weekly totals weight the Pro Lite account even without a session window", async () => {
   const plans = ["plus", "plus", "plus", "prolite"];
   const weekly = [7, 86, 100, 92];
@@ -183,6 +227,17 @@ test("Codex weekly totals weight the Pro Lite account even without a session win
     assert.deepEqual(summarizeCodexFooter(accounts, ["session", "weekly"]), { value: 90.8125, reporting: 3, total: 4 });
   } finally { restore(); }
 });
+test("weekly weights use a 5:1 Pro Lite-to-Plus allowance ratio", () => {
+  const accounts = [
+    { id: "plus-low", active: true, plan: "plus", windows: [{ id: "weekly", remaining: 1 }] },
+    { id: "plus-mid", active: true, plan: "plus", windows: [{ id: "weekly", remaining: 54 }] },
+    { id: "plus-high", active: true, plan: "plus", windows: [{ id: "weekly", remaining: 82 }] },
+    { id: "pro-lite", active: true, plan: "prolite", windows: [{ id: "weekly", remaining: 83 }] },
+  ];
+  assert.deepEqual(summarizeCodexFooter(accounts, ["weekly"]), { value: 69, reporting: 4, total: 4 });
+  assert.notEqual(summarizeCodexFooter(accounts, ["weekly"]).value, 66,
+    "the weighted total is (1 + 54 + 82 + 5×83) / 8 = 69% before display rounding");
+});
 
 test("unmapped Codex plans do not silently count as 1×", () => {
   const accounts = [
@@ -191,4 +246,102 @@ test("unmapped Codex plans do not silently count as 1×", () => {
   ];
   assert.deepEqual(summarizeCodexFooter(accounts, ["weekly"]), { value: 80, reporting: 1, total: 2 });
   assert.deepEqual(summarizeCodexFooter(accounts.slice(1), ["weekly"]), { value: null, reporting: 0, total: 1 });
+});
+
+test("account forecasts use independent 5-hour and weekly reset clocks", async () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const hour = 3_600_000;
+  const iso = (at) => new Date(at).toISOString();
+  let fetchedAt = now - hour / 2;
+  let sessionReset = now + 2 * hour;
+  let session = 80;
+  let weekly = 61;
+  const restore = mockFetch(url => url.includes("/api/providers")
+    ? json({ connections: [{ id: "a", provider: "codex" }] })
+    : url.includes("provider-limits") ? json({ intervalMinutes: 45, caches: { a: {
+      fetchedAt: iso(fetchedAt), quotas: {
+        session: { resetAt: iso(sessionReset), remainingPercentage: session },
+        weekly: { resetAt: iso(now + 4 * 24 * hour), remainingPercentage: weekly },
+      },
+    } } }) : json({ credits: [] }));
+  try {
+    let data;
+    const refresh = async () => { data = await loadUsage(config, data); };
+    const pace = (id, at = now, failed = false) => {
+      const [account] = data[0].accounts;
+      return quotaPace(account.windows.find(window => window.id === id), account, failed, at);
+    };
+    await refresh();
+    await refresh(); // Re-reading the same cache entry cannot create spend history.
+    assert.deepEqual(pace("session"), { target: 40 });
+    assert.equal(Math.round(pace("weekly").target), 57);
+
+    fetchedAt = now;
+    session = 30;
+    weekly = 60;
+    await refresh();
+    assert.deepEqual(pace("session"), { target: 40, exhaustionAt: now + 18 * 60_000, lastsUntilReset: false });
+    assert.equal(pace("session", now + 46 * 60_000).exhaustionAt, undefined);
+    assert.equal(pace("session", now, true), null);
+    assert.equal(pace("session", sessionReset), null);
+    assert.equal(pace("weekly").exhaustionAt, now + 30 * hour);
+
+    fetchedAt = now + 10 * 60_000;
+    session = 90; // Replenishment without a reported reset change breaks the trend.
+    await refresh();
+    assert.equal(pace("session", fetchedAt).exhaustionAt, undefined);
+    fetchedAt = now + 20 * 60_000;
+    session = 89;
+    await refresh();
+    assert.equal(pace("session", fetchedAt).lastsUntilReset, true);
+
+    fetchedAt = now + 2.5 * hour;
+    sessionReset = fetchedAt + 5 * hour;
+    session = 75;
+    await refresh();
+    assert.deepEqual(pace("session", fetchedAt), { target: 100 });
+  } finally { restore(); }
+});
+
+test("5-hour quota can forecast from OmniRoute's 70-minute cache cadence", async () => {
+  const minute = 60_000;
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const resetAt = new Date(now + 2 * 60 * minute).toISOString();
+  let fetchedAt = now - 70 * minute;
+  let remainingPercentage = 90;
+  const restore = mockFetch(url => url.includes("/api/providers")
+    ? json({ connections: [{ id: "a", provider: "codex" }] })
+    : url.includes("provider-limits") ? json({ intervalMinutes: 70, caches: { a: {
+      fetchedAt: new Date(fetchedAt).toISOString(), quotas: { session: { resetAt, remainingPercentage } },
+    } } }) : json({ credits: [] }));
+  try {
+    const previous = await loadUsage(config);
+    fetchedAt = now;
+    remainingPercentage = 20;
+    const [{ accounts: [account] }] = await loadUsage(config, previous);
+    const [window] = account.windows;
+    assert.equal(quotaPace(window, account, false, now + 5 * minute).exhaustionAt, now + 20 * minute);
+    assert.equal(quotaPace(window, account, false, now + 71 * minute).exhaustionAt, undefined);
+  } finally { restore(); }
+});
+
+test("aggregate runout uses remaining capacity and spend weighted by plan", () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const minute = 60_000;
+  const iso = at => new Date(at).toISOString();
+  const window = (id, reset, remaining, before) => ({ id, resetAt: iso(now + reset * minute), remaining,
+    paceSamples: [{ at: now - 20 * minute, remaining: before }, { at: now, remaining }] });
+  const plus = { active: true, plan: "plus", windows: [window("weekly", 120, 20, 40), window("session", 60, 30, 50)] };
+  const pro = { active: true, plan: "prolite", windows: [window("weekly", 180, 90, 90), window("session", 30, 5, 95)] };
+  const exhausted = { active: true, plan: "plus", windows: [window("weekly", 15, 0, 0)] };
+  const forecast = id => aggregateQuotaPace(quotaSummaryEntries([plus, pro, exhausted], id, true), id, false, now);
+  assert.deepEqual(forecast("weekly"), { resetAt: iso(now + 120 * minute), exhaustionAt: now + 120 * minute, lastsUntilReset: true });
+  assert.deepEqual(forecast("session"), { resetAt: iso(now + 60 * minute), exhaustionAt: now + 30 * minute, lastsUntilReset: false });
+  pro.windows[0] = window("weekly", 180, 20, 60);
+  assert.equal(forecast("weekly").exhaustionAt, now + 120 * minute / 11);
+  pro.windows[0].paceSamples.shift();
+  assert.deepEqual(forecast("weekly"), { resetAt: iso(now + 120 * minute) });
+  const next = now + 61 * minute;
+  assert.deepEqual(aggregateQuotaPace(quotaSummaryEntries([plus], "session", true), "session", false, next),
+    { resetAt: iso(now + 60 * minute) });
 });

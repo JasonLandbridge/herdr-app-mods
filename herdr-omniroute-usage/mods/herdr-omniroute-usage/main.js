@@ -3,7 +3,7 @@ import { View } from "gpui-kit";
 import { InputState } from "gpui-base";
 import { checking, closeOverlay, openOverlay, props, shared, setShared, theme } from "herdr";
 import { testConnection, loadUsage, redeemCredit, summarize } from "./omniroute.js";
-import { footer, settingsDialog, confirmRedeem } from "./ui.js";
+import { footer, details, settingsDialog, confirmRedeem } from "./ui.js";
 
 const KEY = "herdr-omniroute-usage";
 const config = () => ({ url: "", token: "", redemptionEnabled: false, hidden: [], hiddenPopup: [], codexWindow: "session", timeMode: "countdown", dateFormat: "system", ...shared(KEY) });
@@ -30,6 +30,13 @@ export default class OmniRouteUsage extends View {
       return;
     }
     if (checking()) return;
+    if (this.view === "details") {
+      const p = props();
+      this.connection = config();
+      this.revision = shared(`${KEY}:revision`) ?? null;
+      if (p.revision === this.revision) { this.data = p.data; this.error = p.error; }
+      cx.timer.every(1000, (next) => next.notify());
+    }
     cx.timer.every(300_000, (next) => this.refresh(next));
     this.refresh(cx);
   }
@@ -153,7 +160,7 @@ export default class OmniRouteUsage extends View {
     }
     const data = this.data ?? [];
     this.collapsedProviders ??= new Set();
-    return footer({ data, hidden: cfg.hidden, hiddenPopup: cfg.hiddenPopup, codexWindow: cfg.codexWindow, summarize,
+    const model = { data, hidden: cfg.hidden, hiddenPopup: cfg.hiddenPopup, codexWindow: cfg.codexWindow, summarize,
       configured: Boolean(cfg.url && cfg.token), stale: Boolean(this.error), loading: Boolean(this.busy), error: this.error,
       border: p?.border, timeMode: cfg.timeMode, dateFormat: cfg.dateFormat,
       redemptionEnabled: cfg.redemptionEnabled,
@@ -163,6 +170,11 @@ export default class OmniRouteUsage extends View {
         next.notify();
       },
       refresh: (next) => this.refresh(next),
+      popout: (next) => {
+        this.closePopup(next);
+        openOverlay({ mod: KEY, kind: "window", key: `${KEY}-details`, width: 0.72, height: 0.78,
+          props: { view: "details", data, error: this.error ?? null, revision } });
+      },
       settings: (next) => {
         this.closePopup(next);
         dialog("settings", 660, 560, { providers: data.map(({ id, label }) => ({ id, label })) });
@@ -171,7 +183,9 @@ export default class OmniRouteUsage extends View {
         this.closePopup(next);
         dialog("confirm", 430, 205, { account: { id: account.id, label: account.label }, credit, instance: cfg.url, revision });
       },
-    }, t, {
+    };
+    if (this.view === "details") return details(model, t, null, () => closeOverlay(p.overlay));
+    return footer(model, t, {
       visible: this.popupVisible,
       hover: (region, hovered, next) => this.hoverPopup(region, hovered, next),
       open: (next) => this.showPopup(next, true),

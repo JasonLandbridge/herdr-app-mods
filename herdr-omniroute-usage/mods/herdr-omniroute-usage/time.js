@@ -20,9 +20,13 @@ export function eventTime(value, { timeMode, dateFormat }, now, credit = false) 
   if (timestamp <= now) return credit ? "Expired" : "Reset due";
   const verb = credit ? "Expires" : "Resets";
   if (timeMode === "timestamp") return `${verb} ${timestampLabel(timestamp, dateFormat)}`;
-  const minutes = Math.ceil((timestamp - now) / 60_000);
+  return `${verb} in ${durationLabel(timestamp - now)}`;
+}
+
+export function durationLabel(ms) {
+  const minutes = Math.ceil(ms / 60_000);
   const days = Math.floor(minutes / 1440);
   const hours = Math.floor(minutes / 60) % 24;
   const parts = [days && `${days}d`, hours && `${hours}h`, minutes % 60 && `${minutes % 60}m`].filter(Boolean);
-  return `${verb} in ${parts.join(" ")}`;
+  return parts.join(" ");
 }

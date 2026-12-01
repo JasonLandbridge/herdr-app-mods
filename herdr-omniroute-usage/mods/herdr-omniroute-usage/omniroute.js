@@ -1,4 +1,5 @@
 import { URL } from "url";
+import { recordPaceSample } from "./pace.js";
 
 const SAFE_ERRORS = new Map([[401, "OmniRoute authentication failed."], [403, "OmniRoute access denied."], [404, "OmniRoute endpoint not found."], [429, "OmniRoute is rate limiting requests."]]);
 let codexAccounts = new Set();
@@ -103,6 +104,8 @@ export async function loadUsage(config, previous = []) {
     const cache = caches[connection.id];
     const account = { id: connection.id, label: label(connection.name, `${connection.provider} account`), active: connection.isActive !== false,
       windows: quotaWindows(cache), balances: walletBalances(cache), fetchedAt: cache?.fetchedAt ?? null, staleAfterMs, credits: [], creditCount: 0 };
+    if (connection.provider === "codex" && account.windows.some(window => window.id === "weekly" && window.remaining === 0))
+      account.windows = account.windows.map(window => window.id === "session" ? { ...window, reportedRemaining: window.remaining, remaining: 0 } : window);
     if (connection.provider === "codex") {
       const plans = [cache?.plan, connection.providerSpecificData?.workspacePlanType, connection.providerSpecificData?.chatgptPlanType];
       account.plan = plans.map((value) => typeof value === "string" ? value.trim().toLowerCase() : "")
@@ -117,6 +120,14 @@ export async function loadUsage(config, previous = []) {
       account.balances = prior.balances;
       account.fetchedAt = prior.fetchedAt;
       account.staleAfterMs = prior.staleAfterMs;
+    }
+    if (account.active && !account.quotaError) {
+      const weeklyBlocked = connection.provider === "codex" && account.windows.some(window => window.id === "weekly" && window.remaining === 0);
+      for (const window of account.windows) {
+        if (weeklyBlocked && window.id === "session") continue;
+        const samples = recordPaceSample(window, account.fetchedAt, prior?.windows.find(entry => entry.id === window.id), staleAfterMs);
+        if (samples) window.paceSamples = samples;
+      }
     }
     if (["codex", "claude", "grok-cli"].includes(connection.provider)) {
       try {
@@ -141,12 +152,21 @@ export async function redeemCredit(config, connectionId, selectionToken, idempot
   return result;
 }
 
+
+const codexAccountWindows = (account, windowIds) => {
+  const windows = Array.isArray(account?.windows) ? account.windows : [];
+  const selected = windows.filter(window => windowIds.includes(window.id));
+  if (windowIds.includes("session") && windows.some(window => window.id === "weekly" && window.remaining === 0))
+    return selected.map(window => window.id === "session" ? { ...window, remaining: 0 } : window);
+  return selected;
+};
+
 export function summarize(accounts, windowIds) {
   if (!Array.isArray(accounts) || accounts.length === 0) return null;
   const ids = Array.isArray(windowIds) ? windowIds : [windowIds];
   const values = accounts.map((account) => {
     const windows = Array.isArray(account?.windows) ? account.windows : [];
-    const selected = windows.filter((window) => ids.includes(window.id));
+    const selected = account?.provider === "codex" ? codexAccountWindows(account, ids) : windows.filter((window) => ids.includes(window.id));
     if (ids.length === 0 || ids.some((id) => !selected.some((window) => window.id === id)) || selected.some((window) => !Number.isFinite(window.remaining))) return null;
     return selected.reduce((sum, window) => sum + window.remaining, 0) / selected.length;
   });
@@ -160,6 +180,18 @@ function codexWeight(account, windowId) {
   return null;
 }
 
+export function* quotaSummaryEntries(accounts, id, codex) {
+  for (const account of accounts) {
+    if (codex && !account.active) continue;
+    const window = account.windows?.find((entry) => entry.id === id);
+    if (!Number.isFinite(window?.remaining)) continue;
+    const weight = codex ? id === "weekly" && window.remaining === 0 ? 0 : codexWeight(account, id) : 1;
+    if (weight === null) continue;
+    const weekly = codex && id === "session" ? account.windows.find((entry) => entry.id === "weekly") : null;
+    yield { account, window: weekly?.remaining === 0 ? { ...window, remaining: 0, resetAt: weekly.resetAt } : window, weight };
+  }
+}
+
 export function summarizeCodexFooter(accounts, windowIds) {
   const active = accounts.filter((account) => account.active);
   let reporting = active.length;
@@ -168,17 +200,16 @@ export function summarizeCodexFooter(accounts, windowIds) {
     let windowSum = 0;
     let weightSum = 0;
     let count = 0;
-    for (const account of active) {
-      const window = account.windows.find((entry) => entry.id === id);
-      const weight = codexWeight(account, id);
-      if (!Number.isFinite(window?.remaining) || weight === null) continue;
+    let exhausted = 0;
+    for (const { window, weight } of quotaSummaryEntries(active, id, true)) {
+      if (weight === 0) { exhausted++; continue; }
       windowSum += window.remaining * weight;
       weightSum += weight;
       count++;
     }
     reporting = Math.min(reporting, count);
-    if (!count) return { value: null, reporting: 0, total: active.length };
-    sum += windowSum / weightSum;
+    if (count) sum += windowSum / weightSum;
+    else if (!exhausted || exhausted !== active.length) return { value: null, reporting: 0, total: active.length };
   }
   return { value: windowIds.length ? sum / windowIds.length : null, reporting, total: active.length };
 }

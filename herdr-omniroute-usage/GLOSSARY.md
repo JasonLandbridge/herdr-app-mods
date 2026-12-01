@@ -20,7 +20,7 @@ A view of remaining quota across the configured accounts of one provider. It com
 A provider-defined period with its own allowance and natural reset. An account may have more than one quota window, such as Codex’s 5-hour and weekly windows.
 
 **Mixed remaining average**:
-The average of the Codex 5-hour and weekly remaining summaries. The two windows contribute equally to Mixed; within each window, accounts with known relative allowances contribute in proportion to those allowances. Mixed is not a pooled allowance or a measure of routing eligibility.
+The average of the Codex 5-hour and weekly remaining summaries. The two windows contribute equally to Mixed; within each window, included accounts with known relative allowances contribute in proportion to those allowances. Accounts at 0% weekly quota are excluded from the weekly component. Mixed is not a pooled allowance or a measure of routing eligibility.
 
 **Natural reset**:
 The scheduled replenishment of a quota window without spending a banked reset.
