@@ -40,7 +40,7 @@ To uninstall, remove the block from your layout and remove only the installed mo
 
 - **Display** controls footer and popup visibility independently. Account names stay out of the footer.
 - **Date & Time** controls countdowns and timestamp formatting. A passed reset is not treated as replenished until OmniRoute reports new values.
-- **Refresh** reloads the OmniRoute cache, not the upstream provider. The popup distinguishes missing, stale, and failed readings.
+- Click the reset arrow or countdown next to an account’s quota bar to ask OmniRoute for fresh quota for just that account. The header refresh forces refresh for all supported active accounts and requires a **write-scoped** CLI access token. A spinner marks the manual refresh in progress. Automatic polling only reads the cache and does not disable manual refresh.
 - **Codex** supports 5-hour, weekly, and Mixed summaries. Automatic capacity mappings cover Plus and Pro Lite weekly; plans without a known weight still appear individually in the popup. See [OmniRoute #21218](https://github.com/cheaper-inference/OmniRoute/issues/21218) for the request for per-window capacity metadata.
 - The Codex weekly weighted average (including the weekly part of Mixed) excludes accounts at 0% weekly quota. If every active account is confirmed exhausted, the weekly reading is 0%. Individual account bars still show exhausted accounts.
 - Individual 5-hour and weekly bars in the popup show an even-spend target tick. If the remaining fill ends left of the tick, you’re spending faster than the target. For example, with four days until the weekly reset, the tick marks 57% remaining.

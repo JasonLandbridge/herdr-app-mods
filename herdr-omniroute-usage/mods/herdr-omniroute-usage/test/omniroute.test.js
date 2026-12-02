@@ -345,3 +345,58 @@ test("aggregate runout uses remaining capacity and spend weighted by plan", () =
   assert.deepEqual(aggregateQuotaPace(quotaSummaryEntries([plus], "session", true), "session", false, next),
     { resetAt: iso(now + 60 * minute) });
 });
+
+test("account refresh fetches just that account live before reading the cache", async () => {
+  const id = "account 1";
+  const quotas = { weekly: { remainingPercentage: 42 } };
+  let live = false;
+  const restore = mockFetch((url, options) => {
+    if (url.endsWith("/api/providers")) return json({ connections: [{ id, provider: "gemini" }] });
+    if (url.endsWith("/api/usage/account%201")) {
+      assert.equal(options.cache, "no-store");
+      live = true;
+      return json({ quotas });
+    }
+    assert.ok(url.endsWith("/api/usage/provider-limits"));
+    assert.equal(options.method, undefined);
+    return json({ caches: { [id]: { quotas: live ? quotas : { weekly: { remainingPercentage: 80 } } } } });
+  });
+  try {
+    const previous = await loadUsage(config);
+    assert.equal(previous[0].accounts[0].windows[0].remaining, 80);
+    const refreshed = await loadUsage(config, previous, { accountId: id });
+    assert.equal(refreshed[0].accounts[0].windows[0].remaining, 42);
+  } finally { restore(); }
+});
+
+test("bulk refresh uses the sync response and surfaces authorization and account failures", async () => {
+  let denied = true;
+  const restore = mockFetch((url, options) => {
+    if (url.endsWith("/api/providers")) return json({ connections: ["a", "b"].map(id => ({ id, provider: "gemini" })) });
+    assert.ok(url.endsWith("/api/usage/provider-limits"));
+    assert.equal(options.method, "POST");
+    if (denied) return json({}, 403);
+    return json({ succeeded: 1, failed: 1, errors: { b: "private detail" }, caches: {
+      a: { quotas: { weekly: { remainingPercentage: 42 } } },
+      b: { quotas: { weekly: { remainingPercentage: 63 } } },
+    } });
+  });
+  try {
+    await assert.rejects(loadUsage(config, [], { force: true }), /write-scoped/);
+    denied = false;
+    const [{ accounts }] = await loadUsage(config, [], { force: true });
+    assert.equal(accounts[0].windows[0].remaining, 42);
+    assert.equal(accounts[1].windows[0].remaining, 63);
+    assert.equal(accounts[1].quotaError, "OmniRoute did not refresh this account’s quota.");
+  } finally { restore(); }
+});
+
+test("a stale live account response is not presented as a successful refresh", async () => {
+  const restore = mockFetch(url => {
+    assert.ok(url.endsWith("/api/usage/a"));
+    return json({ _stale: true, quotas: { weekly: { remainingPercentage: 42 } } });
+  });
+  try {
+    await assert.rejects(loadUsage(config, [], { accountId: "a" }), /could not refresh this account/);
+  } finally { restore(); }
+});

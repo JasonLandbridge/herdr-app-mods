@@ -43,24 +43,39 @@ export default class OmniRouteUsage extends View {
 
   close() { this.closed = true; }
 
-  refresh(cx) {
+  refresh(cx, options) {
     const cfg = config();
-    if (checking() || !cfg.url || !cfg.token || this.busy) return;
+    if (checking() || !cfg.url || !cfg.token || this.manualRefresh || (!options && this.cacheRefresh)) return;
     const previous = sameConnection(this.connection, cfg) ? this.data : undefined;
     this.connection = cfg;
-    this.busy = true;
-    cx.spawn(async (next) => {
-      try {
-        const data = await loadUsage(cfg, previous ?? []);
-        if (sameConnection(cfg, config())) { this.data = data; this.error = null; }
-      } catch (error) {
-        if (sameConnection(cfg, config())) this.error = error.message;
-      } finally {
-        this.busy = false;
-        this.connection = cfg;
-        next.notify();
+    const slot = options ? "manualRefresh" : "cacheRefresh";
+    const operation = { accountId: options?.accountId };
+    this[slot] = operation;
+    if (options) this.refreshError = null;
+    const finish = (next, data, error) => {
+      if (this[slot] !== operation) return;
+      this[slot] = null;
+      if (sameConnection(cfg, config())) {
+        if (error) {
+          if (options) this.refreshError = { accountId: options.accountId, message: error.message };
+          else this.error = error.message;
+        } else {
+          if (options) this.cacheRefresh = null;
+          this.data = data;
+          this.error = null;
+        }
       }
+      next.notify();
+    };
+    const deadline = cx.timer.after(options?.force ? 120_000 : 30_000, (next) => {
+      finish(next, null, new Error("OmniRoute refresh timed out."));
     });
+    cx.spawn(async (next) => {
+      try { finish(next, await loadUsage(cfg, previous ?? [], options)); }
+      catch (error) { finish(next, null, error); }
+      finally { deadline.cancel(); }
+    });
+    cx.notify();
   }
 
   test(cx) {
@@ -153,15 +168,15 @@ export default class OmniRouteUsage extends View {
     if (this.view === "confirm") return confirmRedeem(this, p, cfg, t, () => closeOverlay(p.overlay));
     const revision = shared(`${KEY}:revision`) ?? null;
     const changed = !sameConnection(this.connection, cfg);
-    if (changed && this.connection) { this.data = null; this.error = null; }
-    if (!this.busy && cfg.url && cfg.token && (changed || this.revision !== revision)) {
+    if (changed && this.connection) { this.data = null; this.error = null; this.refreshError = null; }
+    if (!this.cacheRefresh && !this.manualRefresh && cfg.url && cfg.token && (changed || this.revision !== revision)) {
       this.revision = revision;
       cx.spawn((next) => this.refresh(next));
     }
     const data = this.data ?? [];
     this.collapsedProviders ??= new Set();
     const model = { data, hidden: cfg.hidden, hiddenPopup: cfg.hiddenPopup, codexWindow: cfg.codexWindow, summarize,
-      configured: Boolean(cfg.url && cfg.token), stale: Boolean(this.error), loading: Boolean(this.busy), error: this.error,
+      configured: Boolean(cfg.url && cfg.token), stale: Boolean(this.error), loading: Boolean(this.cacheRefresh || this.manualRefresh), error: this.error,
       border: p?.border, timeMode: cfg.timeMode, dateFormat: cfg.dateFormat,
       redemptionEnabled: cfg.redemptionEnabled,
       collapsed: this.collapsedProviders,
@@ -169,7 +184,8 @@ export default class OmniRouteUsage extends View {
         if (!this.collapsedProviders.delete(id)) this.collapsedProviders.add(id);
         next.notify();
       },
-      refresh: (next) => this.refresh(next),
+      manualRefresh: this.manualRefresh, refreshError: this.refreshError,
+      refresh: (next, accountId) => this.refresh(next, accountId === undefined ? { force: true } : { accountId }),
       popout: (next) => {
         this.closePopup(next);
         openOverlay({ mod: KEY, kind: "window", key: `${KEY}-details`, width: 0.72, height: 0.78,

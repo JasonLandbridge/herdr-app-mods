@@ -84,7 +84,10 @@ function quotaTime(id, icon, value, hint, t, iconColor = t.muted) {
     .child(str(value, t.muted).whitespace_nowrap());
 }
 
-function quotaRow(id, label, value, width, resetAt, pace, model, t, now, aggregate = false) {
+const refreshIcon = (size, color, loading) => svg(loading ? "mods/workspace-chrome/spinner.svg" : "frame/settings/refresh.svg")
+  .size(size).flex_none().text_color(color).when(loading, (icon) => icon.spin(900));
+
+function quotaRow(id, label, value, width, resetAt, pace, model, t, now, aggregate = false, accountId) {
   const reset = eventTime(resetAt, model, now);
   const early = pace?.exhaustionAt != null && !pace.lastsUntilReset;
   const remaining = pace?.exhaustionAt > now ? durationLabel(pace.exhaustionAt - now) : null;
@@ -94,15 +97,25 @@ function quotaRow(id, label, value, width, resetAt, pace, model, t, now, aggrega
         : pace && value > 0 ? ["—", "No runout estimate: needs fresh readings showing quota spend in the same reset cycle"] : null;
   return h_flex().min_w(0).gap(8).flex_wrap().items_center().child(str(label, t.muted))
     .child(meter(value, t, width, pace?.target ?? null))
-    .when(reset, (row) => row.child(quotaTime(`${id}-reset`, "frame/settings/refresh.svg",
-      reset === "Reset due" ? "Due" : reset.replace(/^Resets(?: in)? /, ""), aggregate ? `Next account reset · ${reset}` : reset, t)))
+    .when(reset || accountId !== undefined, (row) => {
+      const text = reset === "Reset due" ? "Due" : reset?.replace(/^Resets(?: in)? /, "") ?? "—";
+      const icon = "frame/settings/refresh.svg";
+      if (accountId === undefined) return row.child(quotaTime(`${id}-reset`, icon, text, aggregate ? `Next account reset · ${reset}` : reset, t));
+      const loading = model.manualRefresh?.accountId === accountId;
+      const hint = loading ? "Refreshing this account’s quota" : `${reset ?? "Reset time not reported"} · Refresh this account’s quota`;
+      return row.child(Button.new(`${id}-reset`).px(3).rounded(4).cursor_pointer()
+        .disabled(!model.configured || Boolean(model.manualRefresh)).accessibility_label(hint).tooltip(hint)
+        .hover((e) => e.bg(t.hover)).on_click((_event, cx) => model.refresh(cx, accountId))
+        .child(h_flex().gap(4).items_center().child(refreshIcon(12, loading ? t.working : t.muted, loading))
+          .child(str(text, t.muted).whitespace_nowrap())));
+    })
     .when(forecast, (row) => row.child(quotaTime(`${id}-runout`, "mods/herdr-omniroute-usage/assets/hourglass.svg",
       forecast[0], forecast[1], t, early ? t.ansi3 : t.muted)));
 }
 
 function windowDetails(window, account, model, t, now) {
   const pace = quotaPace(window, account, model.stale, now);
-  const row = quotaRow(`omniroute-${account.id}-${window.id}`, windowLabel(window), window.remaining, 65, window.resetAt, pace, model, t, now);
+  const row = quotaRow(`omniroute-${account.id}-${window.id}`, windowLabel(window), window.remaining, 65, window.resetAt, pace, model, t, now, false, account.id);
   return row.when(window.reportedRemaining != null, (e) => e.child(str(`Weekly limit reached (${caption(window.reportedRemaining)} reported)`, t.ansi3)));
 }
 
@@ -114,8 +127,10 @@ function accountDetails(account, provider, model, t) {
   const inactive = account.active === false;
   return v_flex().gap(4).pl(8).py(4)
     .when(inactive, (e) => e.opacity(0.55))
-    .child(str(inactive ? `${account.label} (inactive)` : account.label, t.foreground).font_semibold())
-    .when(status, (e) => e.child(str(status, t.muted)))
+    .child(h_flex().gap(8).items_center().flex_wrap()
+      .child(str(inactive ? `${account.label} (inactive)` : account.label, t.foreground).font_semibold())
+      .when(status, (row) => row.child(str(status, t.dim))))
+    .when(model.refreshError?.accountId === account.id, (e) => e.child(str(model.refreshError.message, t.ansi3)))
     .when(account.quotaError, (e) => e.child(str(`Quota fetch failed: ${account.quotaError}`, t.ansi3)))
     .children((account.balances ?? []).map((balance) => str(`Balance: ${balanceText(balance)}`, t.muted)))
     .children(account.windows.map((window) => windowDetails(window, account, model, t, now)))
@@ -158,11 +173,11 @@ export function details(model, t, popup, closeWindow) {
       .on_mouse_down_out((_event, cx) => popup.close(cx)))
     .child(h_flex().items_center().gap(8).child(div().flex_1().font_semibold().child("OmniRoute quota remaining"))
       .child(Button.new("omniroute-refresh").size(26).rounded(4).cursor_pointer()
-        .disabled(!model.configured || model.loading)
-        .accessibility_label(model.loading ? "Refreshing cached usage" : "Reload cached usage")
-        .tooltip(model.loading ? "Refreshing cached usage" : "Reload cached usage from OmniRoute")
+        .disabled(!model.configured || Boolean(model.manualRefresh))
+        .accessibility_label(model.manualRefresh && model.manualRefresh.accountId === undefined ? "Refreshing all provider quotas" : "Refresh all provider quotas")
+        .tooltip(model.manualRefresh ? "A manual refresh is in progress" : "Ask OmniRoute to refresh all supported accounts (write token required)")
         .hover((e) => e.bg(t.hover)).on_click((_event, cx) => model.refresh(cx))
-        .child(svg("frame/settings/refresh.svg").size(15).text_color(model.loading || !model.configured ? t.dim : t.foreground)))
+        .child(refreshIcon(15, model.configured ? t.foreground : t.dim, Boolean(model.manualRefresh && model.manualRefresh.accountId === undefined))))
       .when(popup && model.popout, (e) => e.child(Button.new("omniroute-popout").size(26).rounded(4).cursor_pointer()
         .accessibility_label("Pop out quota details").tooltip("Open a larger quota window")
         .hover((el) => el.bg(t.hover)).on_click((_event, cx) => model.popout(cx))
@@ -175,6 +190,7 @@ export function details(model, t, popup, closeWindow) {
         .accessibility_label("Close quota window").tooltip("Close quota window")
         .hover((el) => el.bg(t.hover)).on_click(() => closeWindow())
         .child(svg("mods/pane/close.svg").size(13).text_color(t.foreground)))))
+    .when(model.refreshError && model.refreshError.accountId === undefined, (e) => e.child(str(`Refresh failed: ${model.refreshError.message}`, t.ansi3)))
     .when(model.error, (e) => e.child(str(`Fetch failed: ${model.error}`, t.ansi3)))
     .when(providers.length, (e) => e.child(div().relative().min_h(0)
       .when(popup, (el) => el.flex_none().max_h(385))
@@ -219,7 +235,7 @@ export function settingsDialog(view, providers, cfg, t, close) {
   const panel = v_flex().flex_1().min_w(0).min_h(0).gap(10).id("omniroute-settings-panel").overflow_y_scrollbar();
   if (connection) {
     panel.child(field("Instance URL", view.url)).child(field("OmniRoute access token", view.token))
-      .child(str("Use a read-scoped token for monitoring. Redemption is off by default.", t.muted))
+      .child(str("A read token supports monitoring and individual refresh. Refresh all needs a write token. Redemption is off by default.", t.muted))
       .child(h_flex().items_center().gap(8).child(str("Allow Codex redemption", t.foreground))
         .child(Switch.new("omniroute-enable-redemption").checked(view.redemptionEnabled).disabled(Boolean(view.busy))
           .accessibility_label("Allow Codex redemption").cursor_pointer().on_change((checked, cx) => {

@@ -27,7 +27,11 @@ async function request(config, path, options = {}) {
   } catch {
     throw new Error("Could not reach OmniRoute.");
   }
-  if (!response.ok) throw new Error(SAFE_ERRORS.get(response.status) || `OmniRoute request failed (HTTP ${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(SAFE_ERRORS.get(response.status) || `OmniRoute request failed (HTTP ${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   try { return await response.json(); } catch { throw new Error("OmniRoute returned an invalid response."); }
 }
 
@@ -85,17 +89,33 @@ function quotaWindows(cache) {
   return found;
 }
 
-export async function loadUsage(config, previous = []) {
+export async function loadUsage(config, previous = [], { force = false, accountId } = {}) {
+  if (accountId !== undefined) {
+    const usage = await request(config, `/api/usage/${encodeURIComponent(accountId)}`, { cache: "no-store" });
+    if (usage?._stale || usage?.message || (!quotaWindows(usage).length && !walletBalances(usage).length)) {
+      throw new Error("OmniRoute could not refresh this account’s quota.");
+    }
+  }
   const [providerResult, limitResult] = await Promise.allSettled([
     request(config, "/api/providers"),
-    request(config, "/api/usage/provider-limits"),
+    request(config, "/api/usage/provider-limits", force ? { method: "POST" } : undefined),
   ]);
+  if ((force || accountId !== undefined) && limitResult.status === "rejected") {
+    const status = limitResult.reason.status;
+    if (force && status === 403) throw new Error("Refresh all requires a write-scoped OmniRoute access token.");
+    throw limitResult.reason;
+  }
   if (providerResult.status === "rejected") throw providerResult.reason;
   if (!Array.isArray(providerResult.value?.connections)) throw new Error("OmniRoute returned an invalid account inventory.");
   const connections = providerResult.value.connections.filter((c) => c && typeof c.id === "string" && c.id && typeof c.provider === "string" && c.provider);
   codexAccounts = new Set(connections.filter((c) => c.provider === "codex").map((c) => c.id));
   const limitData = limitResult.status === "fulfilled" ? limitResult.value : null;
   const validCache = limitData?.caches && typeof limitData.caches === "object" && !Array.isArray(limitData.caches);
+  if ((force || accountId !== undefined) && !validCache) throw new Error("OmniRoute returned an invalid quota cache.");
+  if (force && limitData.failed > 0 && limitData.succeeded === 0) throw new Error("OmniRoute could not refresh any provider quotas.");
+  if (accountId !== undefined && (!Object.hasOwn(limitData.caches, accountId) || limitData.caches[accountId]?.message)) {
+    throw new Error("OmniRoute did not return refreshed quota for this account.");
+  }
   const caches = record(limitData?.caches);
   const oldAccounts = new Map(previous.flatMap((provider) => provider.accounts.map((account) => [account.id, account])));
   const staleAfterMs = Number.isFinite(limitData?.intervalMinutes) && limitData.intervalMinutes > 0
@@ -115,6 +135,7 @@ export async function loadUsage(config, previous = []) {
     else if (!validCache) account.quotaError = "OmniRoute returned an invalid quota cache.";
     else if (cache?.message) account.quotaError = "OmniRoute reported a quota refresh failure.";
     const prior = oldAccounts.get(connection.id);
+    if (force && Object.hasOwn(record(limitData.errors), connection.id)) account.quotaError = "OmniRoute did not refresh this account’s quota.";
     if (account.quotaError && prior && !account.windows.length && !account.balances.length) {
       account.windows = prior.windows;
       account.balances = prior.balances;
