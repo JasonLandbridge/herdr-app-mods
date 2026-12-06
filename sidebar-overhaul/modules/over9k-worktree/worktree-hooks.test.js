@@ -244,10 +244,10 @@ test("a failed hook never starts the requested program, skips later hooks, and s
   const { userHome, repo, config } = await fixture();
   const checkoutPath = join(userHome, ".herdr", "worktrees", "Reaparr-failure");
   const hooks = [
-    { name: "failing first attempt", argv: ["sh", "-c", "if [ ! -f first-attempt ]; then touch first-attempt; exit 7; fi; printf setup-ok > setup-ok.txt"], timeout_seconds: 10 },
+    { name: "failing first attempt", argv: ["sh", "-c", "[ -z \"${HERDR_WORKTREE_GATE+x}\" ] || exit 99; if [ ! -f first-attempt ]; then touch first-attempt; exit 7; fi; printf setup-ok > setup-ok.txt"], timeout_seconds: 10 },
     { name: "must not run after failure", argv: ["sh", "-c", "printf second > second.txt"], timeout_seconds: 10 },
   ];
-  const requestedArgv = ["sh", "-c", "printf started > requested.txt"];
+  const requestedArgv = ["sh", "-c", "[ -z \"${HERDR_WORKTREE_GATE+x}\" ] || exit 99; printf started > requested.txt"];
   let launch;
   const result = await createWorktree({
     branch: "failure",
@@ -269,7 +269,7 @@ test("a failed hook never starts the requested program, skips later hooks, and s
   assert.match(gate.stdout, /exit code 7/);
   assert.match(gate.stdout, /Retry setup in this terminal:\nsh -c "\$HERDR_WORKTREE_GATE"/);
   assert.match(gate.stdout, /checkout was kept/);
-  const retry = await runGate(["sh", "-c", hookGateRetryScript(hooks, requestedArgv), "herdr-worktree-hook-retry"], checkoutPath);
+  const retry = await runGate(["sh", "-c", hookGateRetryScript(hooks, requestedArgv), "herdr-worktree-hook-retry"], checkoutPath, "", { HERDR_WORKTREE_GATE: "retry script" });
   assert.equal(retry.code, 0);
   assert.equal(await readFile(join(checkoutPath, "setup-ok.txt"), "utf8"), "setup-ok");
   assert.equal(await readFile(join(checkoutPath, "requested.txt"), "utf8"), "started");

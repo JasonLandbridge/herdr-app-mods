@@ -110,7 +110,7 @@ function hookSetupLines(hooks, metadata) {
     "  hook_timeout=$2",
     "  shift 2",
     "  printf '\\n[worktree] Running hook: %s (timeout %ss)\\n' \"$hook_name\" \"$hook_timeout\"",
-    "  timeout --foreground \"$hook_timeout\" \"$@\"",
+    "  (unset HERDR_WORKTREE_GATE; exec timeout --foreground \"$hook_timeout\" \"$@\")",
     "}",
     "run_hooks() {",
   ];
@@ -143,6 +143,7 @@ function completionLines(requestedArgv, metadata) {
   const lines = [];
   if (labelSetupLines(metadata).length) lines.push(labelGate("succeeded", "success"));
   lines.push("printf '%s\\n' '[worktree] All hooks succeeded.'");
+  lines.push("unset HERDR_WORKTREE_GATE");
   if (Array.isArray(requestedArgv) && requestedArgv.length > 0) lines.push(`exec ${requestedArgv.map(shellQuote).join(" ")}`);
   else lines.push("exec \"${SHELL:-sh}\"");
   return lines;
