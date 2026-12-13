@@ -1372,9 +1372,8 @@ test("remote visual rows retain the native Home owner for focus and close-menu p
   const root = renderSidebar(view);
   const remoteRow = findNode(root, "term-unraid-dev/t-remote");
   assert.equal(textOf(findNode(root, "loose-unraid-dev-MusicBumble")).includes("MusicBumble"), true);
-  const ownerBadge = findNode(remoteRow, "ownership-unraid-dev/sp-home-r:unraid-dev:/workspaces/MusicBumble");
-  assert.ok(ownerBadge, "a visual/native ownership mismatch must render an owner badge");
-  assert.equal(textOf(ownerBadge), "Owner: Home");
+  assert.ok(remoteRow);
+  assert.doesNotMatch(textOf(remoteRow), /Owner:/);
 
   trigger(root, "term-unraid-dev/t-remote", "click", { click_count: 1, modifiers: {} }, host.context());
   assert.deepEqual(host.calls.run, [

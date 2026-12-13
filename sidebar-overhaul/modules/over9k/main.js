@@ -617,17 +617,6 @@ export default class Spaces extends View {
     setShared("over9k.reload", { ...current, status: "acknowledged", acknowledgedAt: Date.now() });
   }
 
-  ownershipBadge(meta, t) {
-    const owner = meta?.owner;
-    const visual = meta?.visual;
-    if (!owner?.id || !visual?.key || owner.id === visual.key
-      || (owner.folder && visual.folder && owner.folder.replace(/\/+$/, "") === visual.folder.replace(/\/+$/, ""))) return null;
-    const ownerLabel = owner.name || owner.folder || owner.id;
-    const visualLabel = visual.label || visual.folder || visual.key;
-    return div().id(`ownership-${owner.id}-${visual.key}`).px(3).rounded(3).text_size(9.5).text_color(t.accent)
-      .bg(t.accent + "20").tooltip(`Visual group ${visualLabel}; actual native owner ${ownerLabel}`)
-      .child(`Owner: ${ownerLabel}`);
-  }
   restoreView(mode) {
     this.viewMode = mode === "status" ? "status" : "space";
     try { localStorage.setItem("sidebar.view", this.viewMode); } catch {}
@@ -883,17 +872,6 @@ export default class Spaces extends View {
       folder: folder ? folder.replace(/\/+$/, "") : null,
     };
   }
-
-  frameGroupVisual(address) {
-    for (const [key, rows] of this.frame?.groups ?? []) {
-      if ((rows ?? []).some(({ p, terminal }) => p?.terminal === address || terminal === address)) {
-        const meta = this.frame?.groupMeta?.get?.(key) ?? this.frame?.groupMeta?.[key] ?? {};
-        return { key, ...meta };
-      }
-    }
-    return null;
-  }
-
 
   hiddenRows() {
     const state = this.visibilityState();
@@ -1951,7 +1929,6 @@ export default class Spaces extends View {
       // Two lines (name, then details): expanded, or listed by state (agentSections:
       // its folder leads the second line, then the details).
       const opt = this.frame.options, two = Boolean(this.tagWhere) || (info && opt.layout === "expanded");
-      const ownership = this.ownershipBadge({ owner: { id: space.id, name: space.name, folder: space.folder }, visual: this.frameGroupVisual(p.terminal) }, t);
       // Picked itself, or going with a picked space (its own) or visual folder row.
       const picked = this.sel.has(`p:${p.pane}`) || this.sel.has(`s:${space.id}`)
         || ((key.startsWith("d:") || key.startsWith("r:")) && this.sel.has(key));
@@ -2006,7 +1983,6 @@ export default class Spaces extends View {
             .child(div().min_w(0).truncate().text_size(12.5).text_color(active || !idle ? t.foreground : t.muted)
               .when(Boolean(two), (el) => el.line_height("15px"))
               .child(a ? agentName(a, tab, p.cwd) : this.termName(p, tab, key)))
-            .when(Boolean(ownership), (el) => el.child(ownership))
             // Its link and count chips: after its details (infoLine) on one line; on
             // two (expanded) or with no details, here on the name's line, at its end,
             // so the line under has the whole width.
